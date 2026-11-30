@@ -22,6 +22,7 @@ class MediaKitPlayerService implements PlayerService, ScrubSeekControl {
   String? _currentPath;
   NativeProperties? _properties;
   Completer<void>? _scrubConfirmation;
+  Future<void>? _nativePause;
   final presentationReady = ValueNotifier<bool>(false);
 
   VideoController get controller => _controller;
@@ -197,7 +198,13 @@ class MediaKitPlayerService implements PlayerService, ScrubSeekControl {
   @override
   Future<void> play() => _player.play().timeout(const Duration(seconds: 12));
   @override
-  Future<void> pause() => _player.pause().timeout(const Duration(seconds: 12));
+  Future<void> pause() {
+    // Future.timeout 不取消原生命令。重试等待同一条命令真正退出。
+    final pending = _nativePause ??= _player.pause().whenComplete(() {
+      _nativePause = null;
+    });
+    return pending.timeout(const Duration(seconds: 12));
+  }
   @override
   Future<void> seekTo(Duration position) => _seek(position);
 

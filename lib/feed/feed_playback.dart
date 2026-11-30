@@ -198,7 +198,6 @@ extension FeedPlayback on FeedController {
                 !identical(player, active)) {
               return;
             }
-            await active.pause();
             await _recover('无法播放 $currentFileName：$message');
           });
         }),
@@ -230,15 +229,19 @@ extension FeedPlayback on FeedController {
       _stallClock?.cancel();
       _run(() async {
         if (_openedMediaId != id || !identical(player, active)) return;
-        await active.pause();
         await _recover('无法播放 $currentFileName：解码停滞');
       });
     });
   }
 
   Future<void> _recover(String message, {bool skip = true}) async {
-    await _unbind();
-    await player?.pause();
+    try {
+      await _unbind();
+      await player?.pause();
+    } catch (e) {
+      _reportPlaybackFailure('$message\n暂停播放器失败：$e');
+      return;
+    }
     _playing = false;
     lastPlaybackError = message;
     errorLog.add(message, currentFileName);
@@ -253,10 +256,21 @@ extension FeedPlayback on FeedController {
         return;
       }
     }
+    _showPlaybackFailure(message);
+  }
+
+  void _showPlaybackFailure(String message) {
     error = message;
+    _playing = false;
     _path = null;
     _openedMediaId = null;
     _queueSessionSave();
+  }
+
+  void _reportPlaybackFailure(String message) {
+    lastPlaybackError = message;
+    errorLog.add(message, currentFileName);
+    _showPlaybackFailure(message);
   }
 
   Future<void> _open({bool saveOutgoingPosition = false}) async {
@@ -273,7 +287,18 @@ extension FeedPlayback on FeedController {
     try {
       // 在任何预加载、文件解析或 seek 等待之前停止离场视频。
       await _unbind();
-      await player?.pause();
+      final outgoingName = _media[_openedMediaId]?.fileName;
+      try {
+        await player?.pause();
+      } catch (e) {
+        // 原生命令超时不等于取消；本次交接不再重发暂停或推进目标。
+        if (saveOutgoingPosition) unawaited(_savePosition());
+        _reportPlaybackFailure(
+          '暂停上一条视频失败（${outgoingName ?? '播放器'}），'
+          '未切换到 $currentFileName：$e',
+        );
+        return;
+      }
       _playing = false;
       if (saveOutgoingPosition) await _savePosition();
       await _openMedia();

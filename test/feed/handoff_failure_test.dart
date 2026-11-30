@@ -102,6 +102,35 @@ void main() {
     }
   });
 
+  for (final failures in [1, 2]) {
+    test('暂停超时只尝试一次并保留同一翻页目标（$failures 次）', () async {
+      final active = feed.player! as HeldFrameSeekPlayer;
+      final pauseCalls = active.pauseCalls;
+      final target = feed.queue.nextId!;
+      active.pauseFailures = failures;
+
+      await feed.next();
+      expect(active.pauseCalls, pauseCalls + 1);
+      expect(feed.busy, false);
+      expect(feed.currentMediaId, target);
+      expect(feed.displayedMediaId, isNull);
+      expect(feed.error, contains('暂停上一条视频失败'));
+      expect(feed.error, contains('模拟原生暂停超时'));
+      expect(feed.lastPlaybackError, feed.error);
+      expect(feed.errorLog.entries.first['message'], feed.error);
+
+      if (failures == 2) {
+        await feed.retry();
+        expect(active.pauseCalls, pauseCalls + 2);
+        expect(feed.currentMediaId, target);
+        expect(feed.displayedMediaId, isNull);
+      }
+      await feed.retry();
+      expect(feed.displayedMediaId, target);
+      expect(feed.error, isNull);
+    });
+  }
+
   test('文件解析超时也清理交接状态，旧视频停声且可以重试', () async {
     final old = feed.player!;
     final target = feed.queue.nextId;
@@ -251,11 +280,16 @@ class HeldFrameSeekPlayer extends FakePlayerService implements ScrubSeekControl 
 
   bool get cancelled => _cancel.isCompleted;
   int pauseCalls = 0;
+  int pauseFailures = 0;
 
   @override
-  Future<void> pause() {
+  Future<void> pause() async {
     pauseCalls++;
-    return super.pause();
+    if (pauseFailures > 0) {
+      pauseFailures--;
+      throw TimeoutException('模拟原生暂停超时');
+    }
+    await super.pause();
   }
 
   @override
