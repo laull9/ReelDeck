@@ -133,6 +133,23 @@ void main() {
     });
   }
 
+  test('原生退出请求保存进度但不拆除仍然挂载的播放器', () async {
+    final id = feed.displayedMediaId!;
+    final active = feed.player! as HeldFrameSeekPlayer;
+    feed.startScrub();
+    await active.seekTo(const Duration(seconds: 4));
+    await Future<void>.delayed(Duration.zero);
+    expect((await db.stateDao.getState(id))?.lastPosition ?? 0, 0);
+    final pauses = active.pauseCalls;
+
+    await feed.checkpointForExit();
+
+    expect((await db.stateDao.getState(id))?.lastPosition, 4000);
+    expect(active.pauseCalls, pauses);
+    expect(active.disposals, 0);
+    expect(active.isPlaying, true);
+  });
+
   test('暂停失败时仍保存进度、排空会话并各释放一次', () async {
     db.delayed.delay = true;
     await feed.next();

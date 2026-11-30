@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -92,6 +93,18 @@ class _ReelDeckAppState extends State<ReelDeckApp> with WidgetsBindingObserver {
       _backgrounded = false;
       _refreshFolders();
     }
+  }
+
+  @override
+  Future<AppExitResponse> didRequestAppExit() async {
+    // 桌面进程可以直接退出，不一定先卸载 Flutter Widget。
+    if (_started) {
+      await feed.checkpointForExit().timeout(
+        const Duration(seconds: 2),
+        onTimeout: () {},
+      );
+    }
+    return AppExitResponse.exit;
   }
 
   Future<void> _closePlaybackAndDatabase() async {

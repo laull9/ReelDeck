@@ -1,6 +1,15 @@
 part of 'feed_controller.dart';
 
 extension FeedPlayback on FeedController {
+  /// 窗口仍在渲染时只存档，不提前销毁播放器纹理。
+  Future<void> checkpointForExit() {
+    _leaveScrub();
+    return _run(() async {
+      await _savePosition();
+      await _sessionWrites;
+    });
+  }
+
   void _leaveScrub() {
     // 请求入队前撤销旧定位，避免 endScrub 阻塞播放器交接。
     _scrubGeneration++;
