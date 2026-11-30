@@ -28,7 +28,7 @@ extension FeedPlayback on FeedController {
           }
         });
     // 翻页可以等实际命令退场，旧定位失败不能中断新视频。
-    _scrubSeek = task.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    _scrubSeek = task.then<void>((_) {}, onError: (Object _, StackTrace _) {});
     return task;
   }
 
