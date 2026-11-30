@@ -60,6 +60,7 @@ class FeedController extends ChangeNotifier {
   List<HiddenRuleEntry> _rules = [];
   Future<void> _pending = Future.value();
   Future<void> _positionWrites = Future.value();
+  Future<void> _sessionWrites = Future.value();
   Future<void> _preloadTask = Future.value();
   bool _disposed = false, _ready = false, _showInfo = true;
   int _revision = -1, _positionSaved = -1, _positionNotified = -1;
@@ -120,6 +121,7 @@ class FeedController extends ChangeNotifier {
   Future<void> get settled async {
     await _pending;
     await _positionWrites;
+    await _sessionWrites;
     await _preloadTask;
     await pool.settled;
   }
@@ -245,7 +247,7 @@ class FeedController extends ChangeNotifier {
         await _savePosition();
         await _open();
       } else {
-        await _saveSession();
+        _queueSessionSave();
       }
     });
   }
@@ -303,18 +305,32 @@ class FeedController extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> _saveSession() async {
-    if (store == null) return;
-    await store!.db.transaction(() async {
-      await store!.db.delete(store!.db.sessions).go();
-      await store!.db.sessionDao.saveSession(
-        SessionsCompanion.insert(
-          scope: scope,
-          queue: jsonEncode(queue.queue),
-          currentIndex: queue.currentIndex,
-          createdAt: DateTime.now(),
-        ),
-      );
+  void _queueSessionSave({int? playedMediaId}) {
+    final db = store?.db;
+    if (db == null) return;
+    // 在入队时捕获会话，写盘慢时也不会把后续翻页的信息写入旧快照。
+    final snapshot = SessionsCompanion.insert(
+      scope: scope,
+      queue: jsonEncode(queue.queue),
+      currentIndex: queue.currentIndex,
+      createdAt: DateTime.now(),
+    );
+    _sessionWrites = _sessionWrites.then((_) async {
+      if (playedMediaId != null && _media.containsKey(playedMediaId)) {
+        try {
+          await db.stateDao.incrementPlayCount(playedMediaId);
+        } catch (e) {
+          debugPrint('保存播放次数失败：$e');
+        }
+      }
+      try {
+        await db.transaction(() async {
+          await db.delete(db.sessions).go();
+          await db.sessionDao.saveSession(snapshot);
+        });
+      } catch (e) {
+        debugPrint('保存播放会话失败：$e');
+      }
     });
   }
 
@@ -368,7 +384,7 @@ class FeedController extends ChangeNotifier {
     if (_path != null && currentMediaId == _openedMediaId) {
       _preloadGeneration++;
       _preloadNeighbors();
-      await _saveSession();
+      _queueSessionSave();
       return;
     }
     await _open();
@@ -441,6 +457,7 @@ class FeedController extends ChangeNotifier {
     _disposed = true;
     await player?.pause();
     await _savePosition();
+    await _sessionWrites;
     await _unbind();
     await pool.dispose();
   }

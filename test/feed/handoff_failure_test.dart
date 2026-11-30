@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:drift/native.dart';
@@ -69,6 +70,36 @@ void main() {
     expect(feed.isPlaying, false);
     db.delayed.release.complete();
     await opening;
+  });
+
+  test('上一条播放记录还在写盘时，不拖动也能停声并连续翻页', () async {
+    final first = feed.queue.nextId!;
+    db.delayed.delay = true;
+    final opening = feed.next();
+    try {
+      await db.delayed.started.future.timeout(const Duration(seconds: 2));
+      expect(feed.displayedMediaId, first);
+      final old = feed.player! as HeldFrameSeekPlayer;
+      final pauseCalls = old.pauseCalls;
+      final target = feed.queue.nextId!;
+
+      await feed.next().timeout(const Duration(seconds: 2));
+      expect(old.pauseCalls, greaterThan(pauseCalls));
+      expect(db.delayed.release.isCompleted, false);
+      expect(feed.displayedMediaId, target);
+      expect(feed.isPlaying, true);
+      expect(feed.error, isNull);
+
+      db.delayed.release.complete();
+      await feed.settled;
+      final session = (await db.sessionDao.getLatestSession())!;
+      expect((jsonDecode(session.queue) as List)[session.currentIndex], target);
+      expect((await db.stateDao.getState(first))?.playCount, 1);
+      expect((await db.stateDao.getState(target))?.playCount, 1);
+    } finally {
+      if (!db.delayed.release.isCompleted) db.delayed.release.complete();
+      await opening;
+    }
   });
 
   test('文件解析超时也清理交接状态，旧视频停声且可以重试', () async {
@@ -219,6 +250,13 @@ class HeldFrameSeekPlayer extends FakePlayerService implements ScrubSeekControl 
   final _cancel = Completer<void>();
 
   bool get cancelled => _cancel.isCompleted;
+  int pauseCalls = 0;
+
+  @override
+  Future<void> pause() {
+    pauseCalls++;
+    return super.pause();
+  }
 
   @override
   Future<void> seekForScrub(Duration position) async {

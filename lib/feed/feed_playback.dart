@@ -256,7 +256,7 @@ extension FeedPlayback on FeedController {
     error = message;
     _path = null;
     _openedMediaId = null;
-    await _saveSession();
+    _queueSessionSave();
   }
 
   Future<void> _open({bool saveOutgoingPosition = false}) async {
@@ -315,7 +315,7 @@ extension FeedPlayback on FeedController {
       _notify();
       await _unbind();
       await player?.pause();
-      await _saveSession();
+      _queueSessionSave();
       return;
     }
 
@@ -401,8 +401,7 @@ extension FeedPlayback on FeedController {
       _notify();
       // 当前视频一开始播放就准备下一条，不等待会话写盘。
       _preloadNeighbors();
-      await store?.db.stateDao.incrementPlayCount(media.id);
-      await _saveSession();
+      _queueSessionSave(playedMediaId: media.id);
     } finally {
       busy = false;
     }
