@@ -42,11 +42,14 @@ void main() {
       expect(results, contains('video1.mp4'));
     });
 
-    test('returns empty list for non-existent directory', () async {
-      final nonExistentPath = p.join(tempDir.path, 'does_not_exist');
-      final results = await scanner.scan(nonExistentPath);
-
-      expect(results, isEmpty);
+    test('throws for missing directory but accepts an empty one', () async {
+      final missing = p.join(tempDir.path, 'does_not_exist');
+      await expectLater(
+        scanner.scan(missing),
+        throwsA(isA<FileSystemException>()),
+      );
+      final empty = await Directory(p.join(tempDir.path, 'empty')).create();
+      expect(await scanner.scan(empty.path), isEmpty);
     });
   });
 }

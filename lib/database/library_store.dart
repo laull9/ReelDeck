@@ -40,6 +40,12 @@ class LibraryStore {
         ),
       );
 
+  Future<void> saveScan(model.Source source, List<model.Media> items) =>
+      db.transaction(() async {
+        await replaceMedia(source.id, items);
+        await saveSource(source);
+      });
+
   Future<List<model.Media>> media() async => (await db.mediaDao.getAllMedia())
       .map(
         (m) => model.Media(

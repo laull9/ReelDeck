@@ -197,7 +197,11 @@ class FeedController extends ChangeNotifier {
         }
         if (_hidden.contains(m.id) || _failed.contains(m.id)) return false;
         final source = sourceManager?.getSourceForMedia(m);
-        if (source != null && !source.enabled) return false;
+        if (source != null &&
+            (!source.enabled ||
+                (!source.recursive && p.dirname(m.relativePath) != '.'))) {
+          return false;
+        }
         if (scope == 'favorites' && !_favorites.contains(m.id)) return false;
         if (scope.startsWith('source:') && scope != 'source:${m.sourceId}') {
           return false;
