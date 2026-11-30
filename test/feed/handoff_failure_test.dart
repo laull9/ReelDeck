@@ -8,6 +8,7 @@ import 'package:reel_deck/database/library_store.dart';
 import 'package:reel_deck/database/state_dao.dart';
 import 'package:reel_deck/feed/feed_controller.dart';
 import 'package:reel_deck/player/player_pool.dart';
+import 'package:reel_deck/player/player_service.dart';
 import 'package:reel_deck/sources/source.dart';
 import 'package:reel_deck/sources/source_manager.dart';
 
@@ -40,7 +41,7 @@ void main() {
     feed = FeedController(
       sourceManager: sources,
       store: store,
-      pool: PlayerPool(playerFactory: FakePlayerService.new),
+      pool: PlayerPool(playerFactory: HeldFrameSeekPlayer.new),
     );
     await feed.initialize();
     await feed.settled;
@@ -87,6 +88,55 @@ void main() {
     expect(feed.isPlaying, true);
   });
 
+  for (final duringFinalSeek in [false, true]) {
+    test('翻页不等待旧画面确认（松手定位：$duringFinalSeek）', () async {
+      final old = feed.player! as HeldFrameSeekPlayer;
+      final oldId = feed.currentMediaId!;
+      final target = feed.queue.nextId!;
+      final blocked = Duration(seconds: duringFinalSeek ? 25 : 10);
+      old.blockAt = blocked;
+      feed.startScrub();
+      feed.scrubTo(const Duration(seconds: 10));
+      feed.scrubTo(const Duration(seconds: 20));
+      final finish = feed.endScrub(const Duration(seconds: 25));
+      try {
+        await old.started.future.timeout(const Duration(seconds: 2));
+        expect(old.isPlaying, true);
+        await feed.next().timeout(const Duration(seconds: 2));
+        expect(old.cancelled, true);
+        expect(old.frame.isCompleted, false);
+        expect(old.isPlaying, false);
+        expect(feed.displayedMediaId, target);
+        expect(feed.player!.position, Duration.zero);
+        expect(feed.error, isNull);
+        expect(
+          (await db.stateDao.getState(oldId))?.lastPosition,
+          blocked.inMilliseconds,
+        );
+      } finally {
+        old.frame.complete();
+        await finish;
+      }
+      expect(feed.displayedMediaId, target);
+      expect(feed.player!.position, Duration.zero);
+    });
+  }
+
+  test('翻页保存旧进度时先停止旧声音', () async {
+    final old = feed.player!;
+    db.delayed.delayPosition = true;
+    final opening = feed.next();
+    try {
+      await db.delayed.positionStarted.future.timeout(const Duration(seconds: 2));
+      expect(old.isPlaying, false);
+    } finally {
+      db.delayed.delayPosition = false;
+      db.delayed.positionRelease.complete();
+      await opening;
+    }
+    expect(feed.displayedMediaId, feed.currentMediaId);
+  });
+
   test('同一个视频重复发送完成事件只前进一条', () async {
     final target = feed.queue.nextId;
     final old = feed.player as FakePlayerService;
@@ -125,6 +175,19 @@ class DelayedDatabase extends AppDatabase {
 class DelayedStateDao extends StateDao {
   DelayedStateDao(super.db);
   bool delay = false;
+  bool delayPosition = false;
+  final positionStarted = Completer<void>();
+  final positionRelease = Completer<void>();
+
+  @override
+  Future<void> updatePosition(int mediaId, int position) async {
+    if (delayPosition) {
+      if (!positionStarted.isCompleted) positionStarted.complete();
+      await positionRelease.future;
+    }
+    await super.updatePosition(mediaId, position);
+  }
+
   final started = Completer<void>();
   final release = Completer<void>();
   @override
@@ -146,5 +209,27 @@ class FailingResolver extends SourceManager {
     if (fail) throw TimeoutException('模拟文件解析超时');
     await gate?.future;
     return super.resolveMediaPath(media);
+  }
+}
+
+class HeldFrameSeekPlayer extends FakePlayerService implements ScrubSeekControl {
+  Duration? blockAt;
+  final started = Completer<void>();
+  final frame = Completer<void>();
+  final _cancel = Completer<void>();
+
+  bool get cancelled => _cancel.isCompleted;
+
+  @override
+  Future<void> seekForScrub(Duration position) async {
+    await seekTo(position); // 命令已确认，只有旧画面的确认挂起。
+    if (position != blockAt) return;
+    started.complete();
+    await Future.any<void>([frame.future, _cancel.future]);
+  }
+
+  @override
+  void cancelScrubConfirmation() {
+    if (started.isCompleted && !cancelled) _cancel.complete();
   }
 }

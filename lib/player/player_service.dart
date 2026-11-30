@@ -38,3 +38,9 @@ abstract class PlayerService {
   Stream<Duration> get durationStream;
   Stream<bool> get completedStream; // fires when video finishes
 }
+
+/// Cancels only frame confirmation, never a submitted native seek command.
+abstract interface class ScrubSeekControl {
+  Future<void> seekForScrub(Duration position);
+  void cancelScrubConfirmation();
+}

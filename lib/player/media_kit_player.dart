@@ -14,13 +14,14 @@ import 'playback_ready.dart';
 import 'native_properties.dart';
 import 'playback_errors.dart';
 
-class MediaKitPlayerService implements PlayerService {
+class MediaKitPlayerService implements PlayerService, ScrubSeekControl {
   late final Player _player;
   late final VideoController _controller;
   late final Future<void> _initialization;
   String _automaticHwdec = 'auto';
   String? _currentPath;
   NativeProperties? _properties;
+  Completer<void>? _scrubConfirmation;
   final presentationReady = ValueNotifier<bool>(false);
 
   VideoController get controller => _controller;
@@ -198,16 +199,48 @@ class MediaKitPlayerService implements PlayerService {
   @override
   Future<void> pause() => _player.pause().timeout(const Duration(seconds: 12));
   @override
-  Future<void> seekTo(Duration position) async {
+  Future<void> seekTo(Duration position) => _seek(position);
+
+  @override
+  Future<void> seekForScrub(Duration position) async {
+    final cancellation = Completer<void>();
+    _scrubConfirmation = cancellation;
+    try {
+      await _seek(position, cancellation: cancellation);
+    } finally {
+      if (identical(_scrubConfirmation, cancellation)) {
+        _scrubConfirmation = null;
+      }
+    }
+  }
+
+  @override
+  void cancelScrubConfirmation() {
+    final pending = _scrubConfirmation;
+    if (pending != null && !pending.isCompleted) pending.complete();
+  }
+
+  Future<void> _seek(Duration position, {Completer<void>? cancellation}) async {
     final deadline = PlaybackDeadline();
+    // 等待实际 seek 命令，只取消旧画面的就绪确认。
     await deadline.wait(_player.seek(position));
+    if (cancellation?.isCompleted == true) return;
     if (_properties case final properties?) {
+      final ready = waitForPlaybackReady(
+        getProperty: (name) {
+          // 已发出的属性读取仍须退出，不再提交后继读取。
+          if (cancellation?.isCompleted == true) {
+            throw StateError('已离开拖动定位的视频');
+          }
+          return properties.get(name);
+        },
+        position: position,
+        playbackRate: isPlaying ? _player.state.rate : 0,
+      );
       await deadline.wait(
-        waitForPlaybackReady(
-          getProperty: properties.get,
-          position: position,
-          playbackRate: isPlaying ? _player.state.rate : 0,
-        ),
+        cancellation == null
+            ? ready
+            : Future.any<void>([cancellation.future, ready]),
       );
     }
   }
