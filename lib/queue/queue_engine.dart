@@ -23,8 +23,6 @@ class QueueEngine {
   }
 
   void reconcile(List<int> eligible, {bool reorderPending = false}) {
-    _nextRound = null;
-    _previousRound = null;
     final current = currentId;
     final allowed = eligible.toSet();
     final retained = _queue.where(allowed.contains).toList();
@@ -45,12 +43,22 @@ class QueueEngine {
       pending = orderer!(pending, _random);
       if (keepCurrent) pending.insert(0, current);
     }
+    final updated = [...played, ...pending];
+    // 库重扫可以改变枚举顺序；队列没有变化就保留跨轮历史和已预热的首项。
+    if (played.length == _currentIndex &&
+        updated.length == _queue.length &&
+        Iterable<int>.generate(updated.length)
+            .every((i) => updated[i] == _queue[i])) {
+      return;
+    }
     if (pending.isEmpty && played.isNotEmpty) {
+      _nextRound = null;
+      _previousRound = null;
       _queue = played;
       _currentIndex = played.length;
       return;
     }
-    restore([...played, ...pending], played.length);
+    restore(updated, played.length);
   }
 
   void restart() => _currentIndex = _queue.isEmpty ? -1 : 0;

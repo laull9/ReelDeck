@@ -275,8 +275,17 @@ void main() {
     await feed.retry();
     final last = feed.currentMediaId;
     await feed.seekTo(const Duration(seconds: 13));
+    await feed.settled;
+    final warm = feed.pool.nextPlayer;
+    final prepared = feed.queue.prepareNextRound(reshuffle: true);
+    await sources.scanSource(sources.sources.single);
+    await feed.settled;
     await feed.next();
     final first = feed.currentMediaId;
+    expect(first, prepared);
+    expect(feed.player, same(warm));
+    await sources.scanSource(sources.sources.single);
+    await feed.settled;
     await feed.previous();
     expect(feed.currentMediaId, last);
     expect(feed.player!.position, const Duration(seconds: 13));
