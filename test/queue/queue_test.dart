@@ -107,6 +107,26 @@ void main() {
       expect(engine.queue.toSet(), oldQueue.toSet());
     });
 
+    test('无变化重扫保留已准备的下一轮和跨轮返回', () {
+      var nextRoundCalls = 0;
+      final engine = QueueEngine()
+        ..orderer = (ids, _) {
+          nextRoundCalls++;
+          return ids.reversed.toList();
+        };
+      engine.restore([1, 2, 3], 2);
+      final prepared = engine.prepareNextRound(reshuffle: true);
+      engine.reconcile([3, 1, 2]);
+      expect(engine.prepareNextRound(reshuffle: true), prepared);
+      expect(nextRoundCalls, 1);
+      engine.startNextRound(reshuffle: true);
+      expect(engine.currentId, prepared);
+      engine.reconcile([2, 3, 1]);
+      expect(engine.previousId, 3);
+      expect(engine.goBack(), true);
+      expect(engine.currentId, 3);
+    });
+
     test('重扫移除媒体后不复用旧下一轮，顺序循环保留首项', () {
       final engine = QueueEngine(random: Random(42));
       engine.restore([1, 2, 3], 2);

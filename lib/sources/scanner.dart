@@ -29,10 +29,7 @@ class SourceScanner {
   /// Returns a list of relative paths relative to [rootPath].
   Future<List<String>> scan(String rootPath, {bool recursive = true}) async {
     final dir = Directory(rootPath);
-    if (!await dir.exists()) {
-      return [];
-    }
-
+    // 目录不可读/消失时让 list 抛错，不能当成成功的空目录。
     final relativePaths = <String>[];
     await for (final entity in dir.list(
       recursive: recursive,
@@ -49,6 +46,9 @@ class SourceScanner {
       }
     }
 
+    if (!await dir.exists()) {
+      throw FileSystemException('扫描期间目录不可用', rootPath);
+    }
     return relativePaths;
   }
 }

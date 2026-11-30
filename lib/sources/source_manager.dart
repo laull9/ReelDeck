@@ -103,7 +103,7 @@ class SourceManager extends ChangeNotifier {
     }
   }
 
-  Future<Source?> _resolve(Source source) async {
+  Future<Source?> _resolve(Source source, {bool persist = true}) async {
     if (source.platform == 'test') return source;
     final result = await StorageBridge.resolve(source.locator);
     if (result == null) return null;
@@ -113,8 +113,10 @@ class SourceManager extends ChangeNotifier {
     );
     final index = _sources.indexWhere((s) => s.id == source.id);
     if (index < 0) return null;
-    _sources[index] = updated;
-    await store?.saveSource(updated);
+    if (persist) {
+      _sources[index] = updated;
+      await store?.saveSource(updated);
+    }
     return updated;
   }
 
@@ -125,8 +127,14 @@ class SourceManager extends ChangeNotifier {
     error = null;
     _notify();
     try {
-      final resolved = await _resolve(source);
-      if (resolved == null) throw const FileSystemException('目录未连接或授权失效');
+      // 重扫使用已登记的目录和设置，而不是调用方持有的旧快照。
+      final current = _sources.where((s) => s.id == source.id).firstOrNull;
+      if (current == null) return;
+      source = current;
+      final resolved = await _resolve(source, persist: false);
+      if (resolved == null) {
+        throw const FileSystemException('目录未连接或授权失效');
+      }
       source = resolved;
       final old = {
         for (final m in _mediaBySource[source.id] ?? <Media>[])
@@ -162,8 +170,11 @@ class SourceManager extends ChangeNotifier {
           recursive: source.recursive,
         );
         for (final rel in paths) {
-          final stat = await File(p.join(source.lastKnownPath, rel)).stat();
-          if (stat.type != FileSystemEntityType.file) continue;
+          final path = p.join(source.lastKnownPath, rel);
+          final stat = await File(path).stat();
+          if (stat.type != FileSystemEntityType.file) {
+            throw FileSystemException('扫描期间文件不可用', path);
+          }
           items.add(
             Media(
               id: old[rel]?.id ?? _nextMediaId++,
@@ -177,12 +188,18 @@ class SourceManager extends ChangeNotifier {
           );
         }
       }
-      if (!_sources.any((s) => s.id == source.id)) return;
-      await store?.replaceMedia(source.id, items);
-      _mediaBySource[source.id] = items;
+      final index = _sources.indexWhere((s) => s.id == source.id);
+      if (index < 0) return;
+      // 浅扫对未访问的子目录没有删除权限；保留条目 ID 和播放状态。
+      if (!source.recursive) {
+        items.addAll(
+          old.values.where((m) => p.dirname(m.relativePath) != '.'),
+        );
+      }
       final updated = source.copyWith(lastScanAt: DateTime.now());
-      _sources[_sources.indexWhere((s) => s.id == source.id)] = updated;
-      await store?.saveSource(updated);
+      await store?.saveScan(updated, items);
+      _mediaBySource[source.id] = items;
+      _sources[index] = updated;
       revision++;
     } catch (e) {
       if (!quiet) error = '扫描 ${source.name} 失败：$e';
@@ -220,9 +237,13 @@ class SourceManager extends ChangeNotifier {
     final index = _sources.indexWhere((s) => s.id == sourceId);
     if (index < 0 || _isScanning) return;
     final updated = _sources[index].copyWith(recursive: recursive);
-    _sources[index] = updated;
     await store?.saveSource(updated);
-    await scanSource(updated);
+    final currentIndex = _sources.indexWhere((s) => s.id == sourceId);
+    if (currentIndex < 0) return;
+    final current = _sources[currentIndex].copyWith(recursive: recursive);
+    _sources[currentIndex] = current;
+    _notify(changed: true);
+    await scanSource(current);
   }
 
   Future<void> fileAction(Media media, String action) async {

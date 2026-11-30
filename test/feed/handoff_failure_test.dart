@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:drift/native.dart';
@@ -8,6 +9,7 @@ import 'package:reel_deck/database/library_store.dart';
 import 'package:reel_deck/database/state_dao.dart';
 import 'package:reel_deck/feed/feed_controller.dart';
 import 'package:reel_deck/player/player_pool.dart';
+import 'package:reel_deck/player/player_service.dart';
 import 'package:reel_deck/sources/source.dart';
 import 'package:reel_deck/sources/source_manager.dart';
 
@@ -18,8 +20,10 @@ void main() {
   late DelayedDatabase db;
   late FailingResolver sources;
   late FeedController feed;
+  Future<void>? checkedClose;
 
   setUp(() async {
+    checkedClose = null;
     folder = await Directory.systemTemp.createTemp('reeldeck-handoff');
     for (final name in ['a', 'b', 'c']) {
       await File('${folder.path}/$name.mp4').writeAsString('fixture');
@@ -40,7 +44,7 @@ void main() {
     feed = FeedController(
       sourceManager: sources,
       store: store,
-      pool: PlayerPool(playerFactory: FakePlayerService.new),
+      pool: PlayerPool(playerFactory: HeldFrameSeekPlayer.new),
     );
     await feed.initialize();
     await feed.settled;
@@ -48,7 +52,7 @@ void main() {
 
   tearDown(() async {
     if (!db.delayed.release.isCompleted) db.delayed.release.complete();
-    await feed.close();
+    await (checkedClose ?? feed.close());
     sources.dispose();
     feed.settings.dispose();
     await db.close();
@@ -70,6 +74,127 @@ void main() {
     await opening;
   });
 
+  test('上一条播放记录还在写盘时，不拖动也能停声并连续翻页', () async {
+    final first = feed.queue.nextId!;
+    db.delayed.delay = true;
+    final opening = feed.next();
+    try {
+      await db.delayed.started.future.timeout(const Duration(seconds: 2));
+      expect(feed.displayedMediaId, first);
+      final old = feed.player! as HeldFrameSeekPlayer;
+      final pauseCalls = old.pauseCalls;
+      final target = feed.queue.nextId!;
+
+      await feed.next().timeout(const Duration(seconds: 2));
+      expect(old.pauseCalls, greaterThan(pauseCalls));
+      expect(db.delayed.release.isCompleted, false);
+      expect(feed.displayedMediaId, target);
+      expect(feed.isPlaying, true);
+      expect(feed.error, isNull);
+
+      db.delayed.release.complete();
+      await feed.settled;
+      final session = (await db.sessionDao.getLatestSession())!;
+      expect((jsonDecode(session.queue) as List)[session.currentIndex], target);
+      expect((await db.stateDao.getState(first))?.playCount, 1);
+      expect((await db.stateDao.getState(target))?.playCount, 1);
+    } finally {
+      if (!db.delayed.release.isCompleted) db.delayed.release.complete();
+      await opening;
+    }
+  });
+
+  for (final failures in [1, 2]) {
+    test('暂停超时只尝试一次并保留同一翻页目标（$failures 次）', () async {
+      final active = feed.player! as HeldFrameSeekPlayer;
+      final pauseCalls = active.pauseCalls;
+      final target = feed.queue.nextId!;
+      active.pauseFailures = failures;
+
+      await feed.next();
+      expect(active.pauseCalls, pauseCalls + 1);
+      expect(feed.busy, false);
+      expect(feed.currentMediaId, target);
+      expect(feed.displayedMediaId, isNull);
+      expect(feed.error, contains('暂停上一条视频失败'));
+      expect(feed.error, contains('模拟原生暂停超时'));
+      expect(feed.lastPlaybackError, feed.error);
+      expect(feed.errorLog.entries.first['message'], feed.error);
+
+      if (failures == 2) {
+        await feed.retry();
+        expect(active.pauseCalls, pauseCalls + 2);
+        expect(feed.currentMediaId, target);
+        expect(feed.displayedMediaId, isNull);
+      }
+      await feed.retry();
+      expect(feed.displayedMediaId, target);
+      expect(feed.error, isNull);
+    });
+  }
+
+  test('原生退出请求保存进度但不拆除仍然挂载的播放器', () async {
+    final id = feed.displayedMediaId!;
+    final active = feed.player! as HeldFrameSeekPlayer;
+    feed.startScrub();
+    await active.seekTo(const Duration(seconds: 4));
+    await Future<void>.delayed(Duration.zero);
+    expect((await db.stateDao.getState(id))?.lastPosition ?? 0, 0);
+    final pauses = active.pauseCalls;
+
+    await feed.checkpointForExit();
+
+    expect((await db.stateDao.getState(id))?.lastPosition, 4000);
+    expect(active.pauseCalls, pauses);
+    expect(active.disposals, 0);
+    expect(active.isPlaying, true);
+  });
+
+  test('暂停失败时仍保存进度、排空会话并各释放一次', () async {
+    db.delayed.delay = true;
+    await feed.next();
+    await db.delayed.started.future.timeout(const Duration(seconds: 2));
+    final id = feed.displayedMediaId!;
+    final active = feed.player! as HeldFrameSeekPlayer;
+    final spare = feed.pool.nextPlayer! as HeldFrameSeekPlayer;
+    try {
+      // 拖动中收到的位置事件不写盘，关闭时须从播放器读取。
+      feed.startScrub();
+      await active.seekTo(const Duration(seconds: 3));
+      await Future<void>.delayed(Duration.zero);
+      expect((await db.stateDao.getState(id))?.lastPosition ?? 0, 0);
+      final failure = TimeoutException('关闭时模拟原生暂停超时');
+      active.closePauseFailure = failure;
+      final pauses = active.pauseCalls;
+      int? positionAtDisposal;
+      int? sessionIdAtDisposal;
+      active.onDispose = () async {
+        positionAtDisposal = (await db.stateDao.getState(id))?.lastPosition;
+        final session = (await db.sessionDao.getLatestSession())!;
+        sessionIdAtDisposal =
+            (jsonDecode(session.queue) as List)[session.currentIndex] as int;
+      };
+      final closing = feed.close();
+      final expectedFailure = expectLater(closing, throwsA(same(failure)));
+      checkedClose = expectedFailure;
+      expect(feed.close(), same(closing));
+      await active.closePauseAttempted.future.timeout(
+        const Duration(seconds: 2),
+      );
+      expect(active.disposals, 0);
+      db.delayed.release.complete();
+      await expectedFailure;
+      expect(active.pauseCalls, pauses + 1);
+      expect(active.disposals, 1);
+      expect(spare.disposals, 1);
+      expect(feed.pool.players, isEmpty);
+      expect(positionAtDisposal, 3000);
+      expect(sessionIdAtDisposal, id);
+    } finally {
+      if (!db.delayed.release.isCompleted) db.delayed.release.complete();
+    }
+  });
+
   test('文件解析超时也清理交接状态，旧视频停声且可以重试', () async {
     final old = feed.player!;
     final target = feed.queue.nextId;
@@ -85,6 +210,55 @@ void main() {
     expect(feed.error, isNull);
     expect(feed.displayedMediaId, target);
     expect(feed.isPlaying, true);
+  });
+
+  for (final duringFinalSeek in [false, true]) {
+    test('翻页不等待旧画面确认（松手定位：$duringFinalSeek）', () async {
+      final old = feed.player! as HeldFrameSeekPlayer;
+      final oldId = feed.currentMediaId!;
+      final target = feed.queue.nextId!;
+      final blocked = Duration(seconds: duringFinalSeek ? 25 : 10);
+      old.blockAt = blocked;
+      feed.startScrub();
+      feed.scrubTo(const Duration(seconds: 10));
+      feed.scrubTo(const Duration(seconds: 20));
+      final finish = feed.endScrub(const Duration(seconds: 25));
+      try {
+        await old.started.future.timeout(const Duration(seconds: 2));
+        expect(old.isPlaying, true);
+        await feed.next().timeout(const Duration(seconds: 2));
+        expect(old.cancelled, true);
+        expect(old.frame.isCompleted, false);
+        expect(old.isPlaying, false);
+        expect(feed.displayedMediaId, target);
+        expect(feed.player!.position, Duration.zero);
+        expect(feed.error, isNull);
+        expect(
+          (await db.stateDao.getState(oldId))?.lastPosition,
+          blocked.inMilliseconds,
+        );
+      } finally {
+        old.frame.complete();
+        await finish;
+      }
+      expect(feed.displayedMediaId, target);
+      expect(feed.player!.position, Duration.zero);
+    });
+  }
+
+  test('翻页保存旧进度时先停止旧声音', () async {
+    final old = feed.player!;
+    db.delayed.delayPosition = true;
+    final opening = feed.next();
+    try {
+      await db.delayed.positionStarted.future.timeout(const Duration(seconds: 2));
+      expect(old.isPlaying, false);
+    } finally {
+      db.delayed.delayPosition = false;
+      db.delayed.positionRelease.complete();
+      await opening;
+    }
+    expect(feed.displayedMediaId, feed.currentMediaId);
   });
 
   test('同一个视频重复发送完成事件只前进一条', () async {
@@ -125,6 +299,19 @@ class DelayedDatabase extends AppDatabase {
 class DelayedStateDao extends StateDao {
   DelayedStateDao(super.db);
   bool delay = false;
+  bool delayPosition = false;
+  final positionStarted = Completer<void>();
+  final positionRelease = Completer<void>();
+
+  @override
+  Future<void> updatePosition(int mediaId, int position) async {
+    if (delayPosition) {
+      if (!positionStarted.isCompleted) positionStarted.complete();
+      await positionRelease.future;
+    }
+    await super.updatePosition(mediaId, position);
+  }
+
   final started = Completer<void>();
   final release = Completer<void>();
   @override
@@ -146,5 +333,54 @@ class FailingResolver extends SourceManager {
     if (fail) throw TimeoutException('模拟文件解析超时');
     await gate?.future;
     return super.resolveMediaPath(media);
+  }
+}
+
+class HeldFrameSeekPlayer extends FakePlayerService implements ScrubSeekControl {
+  Duration? blockAt;
+  final started = Completer<void>();
+  final frame = Completer<void>();
+  final _cancel = Completer<void>();
+
+  bool get cancelled => _cancel.isCompleted;
+  int pauseCalls = 0;
+  int pauseFailures = 0;
+  Object? closePauseFailure;
+  final closePauseAttempted = Completer<void>();
+  int disposals = 0;
+  Future<void> Function()? onDispose;
+
+  @override
+  Future<void> dispose() async {
+    disposals++;
+    await onDispose?.call();
+    await super.dispose();
+  }
+
+  @override
+  Future<void> pause() async {
+    pauseCalls++;
+    if (closePauseFailure case final failure?) {
+      closePauseAttempted.complete();
+      throw failure;
+    }
+    if (pauseFailures > 0) {
+      pauseFailures--;
+      throw TimeoutException('模拟原生暂停超时');
+    }
+    await super.pause();
+  }
+
+  @override
+  Future<void> seekForScrub(Duration position) async {
+    await seekTo(position); // 命令已确认，只有旧画面的确认挂起。
+    if (position != blockAt) return;
+    started.complete();
+    await Future.any<void>([frame.future, _cancel.future]);
+  }
+
+  @override
+  void cancelScrubConfirmation() {
+    if (started.isCompleted && !cancelled) _cancel.complete();
   }
 }

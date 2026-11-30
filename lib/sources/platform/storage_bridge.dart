@@ -19,9 +19,8 @@ class StorageBridge {
       'locator': locator,
       'recursive': recursive,
     });
-    return (result ?? [])
-        .map((e) => Map<String, dynamic>.from(e as Map))
-        .toList();
+    if (result == null) throw StateError('目录扫描未返回结果');
+    return result.map((e) => Map<String, dynamic>.from(e as Map)).toList();
   }
 
   static Future<String?> media(String locator, String path) =>

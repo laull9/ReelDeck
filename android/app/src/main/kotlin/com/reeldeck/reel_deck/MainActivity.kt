@@ -97,6 +97,12 @@ class MainActivity : FlutterActivity() {
             DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED)
         val cursor = contentResolver.query(children, columns, null, null, null) ?: error("无法读取目录")
         cursor.use {
+            val extras = it.extras
+            if (extras.getBoolean(DocumentsContract.EXTRA_LOADING)) {
+                error("目录列表仍在加载，请稍后重试")
+            }
+            extras.getString(DocumentsContract.EXTRA_ERROR)?.let { message -> error(message) }
+            // Android's provider may add extras only after data is fetched.
             while (it.moveToNext()) {
                 val childId = it.getString(0)
                 val name = it.getString(1)
@@ -107,6 +113,11 @@ class MainActivity : FlutterActivity() {
                     result.add(mapOf("path" to path, "size" to it.getLong(3), "modified" to it.getLong(4)))
                 }
             }
+            val completedExtras = it.extras
+            if (completedExtras.getBoolean(DocumentsContract.EXTRA_LOADING)) {
+                error("目录列表仍在加载，请稍后重试")
+            }
+            completedExtras.getString(DocumentsContract.EXTRA_ERROR)?.let { message -> error(message) }
         }
         return result
     }

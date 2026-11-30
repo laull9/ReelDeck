@@ -60,6 +60,7 @@ class FeedController extends ChangeNotifier {
   List<HiddenRuleEntry> _rules = [];
   Future<void> _pending = Future.value();
   Future<void> _positionWrites = Future.value();
+  Future<void> _sessionWrites = Future.value();
   Future<void> _preloadTask = Future.value();
   bool _disposed = false, _ready = false, _showInfo = true;
   int _revision = -1, _positionSaved = -1, _positionNotified = -1;
@@ -75,6 +76,7 @@ class FeedController extends ChangeNotifier {
   bool _playing = false;
   bool _isScrubbing = false;
   Duration? _scrubTarget;
+  int _scrubGeneration = 0;
   bool _seekInProgress = false;
   Future<void> _scrubSeek = Future.value();
 
@@ -119,6 +121,7 @@ class FeedController extends ChangeNotifier {
   Future<void> get settled async {
     await _pending;
     await _positionWrites;
+    await _sessionWrites;
     await _preloadTask;
     await pool.settled;
   }
@@ -194,7 +197,11 @@ class FeedController extends ChangeNotifier {
         }
         if (_hidden.contains(m.id) || _failed.contains(m.id)) return false;
         final source = sourceManager?.getSourceForMedia(m);
-        if (source != null && !source.enabled) return false;
+        if (source != null &&
+            (!source.enabled ||
+                (!source.recursive && p.dirname(m.relativePath) != '.'))) {
+          return false;
+        }
         if (scope == 'favorites' && !_favorites.contains(m.id)) return false;
         if (scope.startsWith('source:') && scope != 'source:${m.sourceId}') {
           return false;
@@ -244,7 +251,7 @@ class FeedController extends ChangeNotifier {
         await _savePosition();
         await _open();
       } else {
-        await _saveSession();
+        _queueSessionSave();
       }
     });
   }
@@ -302,18 +309,32 @@ class FeedController extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> _saveSession() async {
-    if (store == null) return;
-    await store!.db.transaction(() async {
-      await store!.db.delete(store!.db.sessions).go();
-      await store!.db.sessionDao.saveSession(
-        SessionsCompanion.insert(
-          scope: scope,
-          queue: jsonEncode(queue.queue),
-          currentIndex: queue.currentIndex,
-          createdAt: DateTime.now(),
-        ),
-      );
+  void _queueSessionSave({int? playedMediaId}) {
+    final db = store?.db;
+    if (db == null) return;
+    // 在入队时捕获会话，写盘慢时也不会把后续翻页的信息写入旧快照。
+    final snapshot = SessionsCompanion.insert(
+      scope: scope,
+      queue: jsonEncode(queue.queue),
+      currentIndex: queue.currentIndex,
+      createdAt: DateTime.now(),
+    );
+    _sessionWrites = _sessionWrites.then((_) async {
+      if (playedMediaId != null && _media.containsKey(playedMediaId)) {
+        try {
+          await db.stateDao.incrementPlayCount(playedMediaId);
+        } catch (e) {
+          debugPrint('保存播放次数失败：$e');
+        }
+      }
+      try {
+        await db.transaction(() async {
+          await db.delete(db.sessions).go();
+          await db.sessionDao.saveSession(snapshot);
+        });
+      } catch (e) {
+        debugPrint('保存播放会话失败：$e');
+      }
     });
   }
 
@@ -321,27 +342,32 @@ class FeedController extends ChangeNotifier {
       settings.reshuffleAfterRound &&
       ['shuffle', 'smart'].contains(settings.queueOrder);
 
-  Future<void> next() => _run(_advance);
+  Future<void> next() {
+    if (canGoNext) _leaveScrub();
+    return _run(_advance);
+  }
 
   Future<void> _advance() async {
-    await _savePosition();
     if (!queue.advance()) {
       if (!settings.loopQueue || queue.queue.isEmpty) {
         await player?.pause();
         _pauseImage();
+        await _savePosition();
         return;
       }
       queue.startNextRound(reshuffle: _shuffleRound);
     }
-    await _open();
+    await _open(saveOutgoingPosition: true);
   }
 
-  Future<void> previous() => _run(() async {
-    if (queue.previousId == null) return;
-    await _savePosition();
-    queue.goBack();
-    await _open();
-  });
+  Future<void> previous() {
+    if (canGoPrevious) _leaveScrub();
+    return _run(() async {
+      if (queue.previousId == null) return;
+      queue.goBack();
+      await _open(saveOutgoingPosition: true);
+    });
+  }
   Future<void> reshuffle() => _run(() async {
     await _savePosition();
     queue.reshuffle();
@@ -362,7 +388,7 @@ class FeedController extends ChangeNotifier {
     if (_path != null && currentMediaId == _openedMediaId) {
       _preloadGeneration++;
       _preloadNeighbors();
-      await _saveSession();
+      _queueSessionSave();
       return;
     }
     await _open();
@@ -395,11 +421,13 @@ class FeedController extends ChangeNotifier {
   });
 
   void startScrub() {
+    if (_opening || busy || _path == null) return;
+    _leaveScrub();
     _isScrubbing = true;
   }
 
   void scrubTo(Duration target) {
-    if (_path == null) return;
+    if (!_isScrubbing || _path == null) return;
     final clamped = Duration(
       milliseconds: target.inMilliseconds.clamp(0, duration.inMilliseconds),
     );
@@ -409,44 +437,7 @@ class FeedController extends ChangeNotifier {
     if (imageBytes == null) _dispatchThrottledSeek();
   }
 
-  void _dispatchThrottledSeek() {
-    if (_seekInProgress || _scrubTarget == null || _path == null) return;
-    final target = _scrubTarget!;
-    _scrubTarget = null;
-    _seekInProgress = true;
-    final active = player!;
-    _scrubSeek = active
-        .seekTo(target)
-        .catchError((Object e) {
-          error = '跳转失败：$e';
-        })
-        .whenComplete(() {
-          _seekInProgress = false;
-          if (_isScrubbing &&
-              identical(player, active) &&
-              _scrubTarget != null) {
-            _dispatchThrottledSeek();
-          }
-        });
-  }
-
-  Future<void> endScrub([Duration? finalTarget]) {
-    _isScrubbing = false;
-    final target = finalTarget ?? _scrubTarget ?? position;
-    _scrubTarget = null;
-    return _run(() async {
-      await _scrubSeek;
-      if (_path != null) {
-        final clamped = Duration(
-          milliseconds: target.inMilliseconds.clamp(0, duration.inMilliseconds),
-        );
-        position = clamped;
-        if (imageBytes == null) await player?.seekTo(clamped);
-        _completed = false;
-        await _savePosition(clamped);
-      }
-    });
-  }
+  Future<void> endScrub([Duration? finalTarget]) => _finishScrub(finalTarget);
 
   void seekForward({Duration amount = const Duration(seconds: 5)}) =>
       seekTo(position + amount);
@@ -460,24 +451,49 @@ class FeedController extends ChangeNotifier {
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {
+    _disposed = true;
+    _leaveScrub();
+    _preloadGeneration++;
+
+    (Object, StackTrace)? firstFailure;
+    Future<void> attempt(Future<void> Function() step) async {
+      try {
+        await step();
+      } catch (error, stack) {
+        firstFailure ??= (error, stack);
+      }
+    }
+
+    await attempt(() => _pending);
     sourceManager?.removeListener(_sourcesChanged);
     settings.removeListener(_settingsChanged);
-    _preloadGeneration++;
-    await _pending;
     _pauseImage();
-    await _preloadTask;
-    await errorLog.flushed;
-    _disposed = true;
-    await player?.pause();
-    await _savePosition();
-    await _unbind();
-    await pool.dispose();
+    await attempt(() => _preloadTask);
+    await attempt(_unbind);
+    await attempt(() async {
+      await player?.pause();
+    });
+    // 即使原生暂停失败，仍保存最后可用的位置并排空写入。
+    await attempt(() => _savePosition());
+    await attempt(() => _positionWrites);
+    await attempt(() => _sessionWrites);
+    await attempt(() => errorLog.flushed);
+    await attempt(pool.dispose);
+    if (firstFailure case final failure?) {
+      Error.throwWithStackTrace(failure.$1, failure.$2);
+    }
   }
 
   @override
   void dispose() {
     _disposed = true;
-    unawaited(close());
+    unawaited(
+      close().catchError((Object error, StackTrace stack) {
+        FlutterError.reportError(
+          FlutterErrorDetails(exception: error, stack: stack),
+        );
+      }),
+    );
     super.dispose();
   }
 }

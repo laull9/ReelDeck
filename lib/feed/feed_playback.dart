@@ -1,6 +1,100 @@
 part of 'feed_controller.dart';
 
 extension FeedPlayback on FeedController {
+  /// 窗口仍在渲染时只存档，不提前销毁播放器纹理。
+  Future<void> checkpointForExit() {
+    _leaveScrub();
+    return _run(() async {
+      await _savePosition();
+      await _sessionWrites;
+    });
+  }
+
+  void _leaveScrub() {
+    // 请求入队前撤销旧定位，避免 endScrub 阻塞播放器交接。
+    _scrubGeneration++;
+    _isScrubbing = false;
+    _scrubTarget = null;
+    if (player case final ScrubSeekControl active) {
+      active.cancelScrubConfirmation();
+    }
+  }
+
+  Future<void> _seekForScrub(PlayerService active, Duration target) {
+    if (active case final ScrubSeekControl scrub) {
+      return scrub.seekForScrub(target);
+    }
+    return active.seekTo(target);
+  }
+
+  Future<void> _trackScrubSeek(PlayerService active, Duration target) {
+    _seekInProgress = true;
+    final task = Future<void>.sync(() => _seekForScrub(active, target))
+        .whenComplete(() {
+          _seekInProgress = false;
+          if (_isScrubbing && identical(player, active)) {
+            _dispatchThrottledSeek();
+          }
+        });
+    // 翻页可以等实际命令退场，旧定位失败不能中断新视频。
+    _scrubSeek = task.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return task;
+  }
+
+  void _dispatchThrottledSeek() {
+    final active = player;
+    final target = _scrubTarget;
+    if (_seekInProgress || target == null || _path == null || active == null) {
+      return;
+    }
+    final generation = _scrubGeneration;
+    _scrubTarget = null;
+    unawaited(
+      _trackScrubSeek(active, target).catchError((Object e) {
+        if (_scrubGeneration == generation && identical(player, active)) {
+          error = '跳转失败：$e';
+        }
+      }),
+    );
+  }
+
+  Future<void> _finishScrub(Duration? finalTarget) {
+    if (!_isScrubbing) return Future.value();
+    _isScrubbing = false;
+    final active = player;
+    final media = _openedMediaId;
+    final generation = _scrubGeneration;
+    final target = finalTarget ?? _scrubTarget ?? position;
+    _scrubTarget = null;
+
+    bool stillCurrent() =>
+        _scrubGeneration == generation &&
+        _openedMediaId == media &&
+        identical(player, active) &&
+        _path != null;
+
+    return _run(() async {
+      if (!stillCurrent()) return;
+      await _scrubSeek;
+      if (!stillCurrent()) return;
+      final clamped = Duration(
+        milliseconds: target.inMilliseconds.clamp(0, duration.inMilliseconds),
+      );
+      try {
+        if (imageBytes == null && active != null) {
+          await _trackScrubSeek(active, clamped);
+        }
+      } catch (_) {
+        if (stillCurrent()) rethrow;
+        return;
+      }
+      if (!stillCurrent()) return;
+      position = clamped;
+      _completed = false;
+      await _savePosition(clamped);
+    });
+  }
+
   Future<Duration> _resumePosition(int id) async {
     if (!settings.rememberPosition) return Duration.zero;
     final state = await store?.db.stateDao.getState(id);
@@ -113,7 +207,6 @@ extension FeedPlayback on FeedController {
                 !identical(player, active)) {
               return;
             }
-            await active.pause();
             await _recover('无法播放 $currentFileName：$message');
           });
         }),
@@ -145,15 +238,19 @@ extension FeedPlayback on FeedController {
       _stallClock?.cancel();
       _run(() async {
         if (_openedMediaId != id || !identical(player, active)) return;
-        await active.pause();
         await _recover('无法播放 $currentFileName：解码停滞');
       });
     });
   }
 
   Future<void> _recover(String message, {bool skip = true}) async {
-    await _unbind();
-    await player?.pause();
+    try {
+      await _unbind();
+      await player?.pause();
+    } catch (e) {
+      _reportPlaybackFailure('$message\n暂停播放器失败：$e');
+      return;
+    }
     _playing = false;
     lastPlaybackError = message;
     errorLog.add(message, currentFileName);
@@ -168,14 +265,26 @@ extension FeedPlayback on FeedController {
         return;
       }
     }
-    error = message;
-    _path = null;
-    _openedMediaId = null;
-    await _saveSession();
+    _showPlaybackFailure(message);
   }
 
-  Future<void> _open() async {
+  void _showPlaybackFailure(String message) {
+    error = message;
+    _playing = false;
+    _path = null;
+    _openedMediaId = null;
+    _queueSessionSave();
+  }
+
+  void _reportPlaybackFailure(String message) {
+    lastPlaybackError = message;
+    errorLog.add(message, currentFileName);
+    _showPlaybackFailure(message);
+  }
+
+  Future<void> _open({bool saveOutgoingPosition = false}) async {
     _opening = true;
+    _leaveScrub();
     error = null;
     // 快速命中缓存时不闪加载圈；暂停、文件解析等慢阶段也必须有可见反馈。
     final loading = Timer(const Duration(milliseconds: 150), () {
@@ -187,8 +296,20 @@ extension FeedPlayback on FeedController {
     try {
       // 在任何预加载、文件解析或 seek 等待之前停止离场视频。
       await _unbind();
-      await player?.pause();
+      final outgoingName = _media[_openedMediaId]?.fileName;
+      try {
+        await player?.pause();
+      } catch (e) {
+        // 原生命令超时不等于取消；本次交接不再重发暂停或推进目标。
+        if (saveOutgoingPosition) unawaited(_savePosition());
+        _reportPlaybackFailure(
+          '暂停上一条视频失败（${outgoingName ?? '播放器'}），'
+          '未切换到 $currentFileName：$e',
+        );
+        return;
+      }
       _playing = false;
+      if (saveOutgoingPosition) await _savePosition();
       await _openMedia();
     } catch (e) {
       await _recover('视频打开失败：$e', skip: e is! TimeoutException);
@@ -211,10 +332,8 @@ extension FeedPlayback on FeedController {
       await _preloadTask.timeout(const Duration(seconds: 12));
     }
     _preloadGeneration++;
-    _isScrubbing = false;
     _pauseImage();
     imageBytes = null;
-    _scrubTarget = null;
     await _scrubSeek;
     error = null;
 
@@ -230,7 +349,7 @@ extension FeedPlayback on FeedController {
       _notify();
       await _unbind();
       await player?.pause();
-      await _saveSession();
+      _queueSessionSave();
       return;
     }
 
@@ -316,8 +435,7 @@ extension FeedPlayback on FeedController {
       _notify();
       // 当前视频一开始播放就准备下一条，不等待会话写盘。
       _preloadNeighbors();
-      await store?.db.stateDao.incrementPlayCount(media.id);
-      await _saveSession();
+      _queueSessionSave(playedMediaId: media.id);
     } finally {
       busy = false;
     }
