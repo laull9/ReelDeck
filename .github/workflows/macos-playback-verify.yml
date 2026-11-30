@@ -1,0 +1,32 @@
+name: macOS playback verification
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-playback:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/v0.5.2'
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.5'
+          architecture: arm64
+          cache: true
+      - run: flutter config --enable-macos-arm64-only
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter build macos --release --no-pub
+      - name: Prepare synthetic decode fixtures
+        run: |
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          python3 scripts/prepare_decode_stress.py
+      - name: Verify native 4K60 decoding and damaged-media recovery
+        run: python3 scripts/run_native_decode_test.py
