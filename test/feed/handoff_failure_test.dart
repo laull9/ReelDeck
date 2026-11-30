@@ -20,8 +20,10 @@ void main() {
   late DelayedDatabase db;
   late FailingResolver sources;
   late FeedController feed;
+  Future<void>? checkedClose;
 
   setUp(() async {
+    checkedClose = null;
     folder = await Directory.systemTemp.createTemp('reeldeck-handoff');
     for (final name in ['a', 'b', 'c']) {
       await File('${folder.path}/$name.mp4').writeAsString('fixture');
@@ -50,7 +52,7 @@ void main() {
 
   tearDown(() async {
     if (!db.delayed.release.isCompleted) db.delayed.release.complete();
-    await feed.close();
+    await (checkedClose ?? feed.close());
     sources.dispose();
     feed.settings.dispose();
     await db.close();
@@ -130,6 +132,51 @@ void main() {
       expect(feed.error, isNull);
     });
   }
+
+  test('暂停失败时仍保存进度、排空会话并各释放一次', () async {
+    db.delayed.delay = true;
+    await feed.next();
+    await db.delayed.started.future.timeout(const Duration(seconds: 2));
+    final id = feed.displayedMediaId!;
+    final active = feed.player! as HeldFrameSeekPlayer;
+    final spare = feed.pool.nextPlayer! as HeldFrameSeekPlayer;
+    try {
+      // 拖动中收到的位置事件不写盘，关闭时须从播放器读取。
+      feed.startScrub();
+      await active.seekTo(const Duration(seconds: 3));
+      await Future<void>.delayed(Duration.zero);
+      expect((await db.stateDao.getState(id))?.lastPosition ?? 0, 0);
+      final failure = TimeoutException('关闭时模拟原生暂停超时');
+      active.closePauseFailure = failure;
+      final pauses = active.pauseCalls;
+      int? positionAtDisposal;
+      int? sessionIdAtDisposal;
+      active.onDispose = () async {
+        positionAtDisposal = (await db.stateDao.getState(id))?.lastPosition;
+        final session = (await db.sessionDao.getLatestSession())!;
+        sessionIdAtDisposal =
+            (jsonDecode(session.queue) as List)[session.currentIndex] as int;
+      };
+      final closing = feed.close();
+      final expectedFailure = expectLater(closing, throwsA(same(failure)));
+      checkedClose = expectedFailure;
+      expect(feed.close(), same(closing));
+      await active.closePauseAttempted.future.timeout(
+        const Duration(seconds: 2),
+      );
+      expect(active.disposals, 0);
+      db.delayed.release.complete();
+      await expectedFailure;
+      expect(active.pauseCalls, pauses + 1);
+      expect(active.disposals, 1);
+      expect(spare.disposals, 1);
+      expect(feed.pool.players, isEmpty);
+      expect(positionAtDisposal, 3000);
+      expect(sessionIdAtDisposal, id);
+    } finally {
+      if (!db.delayed.release.isCompleted) db.delayed.release.complete();
+    }
+  });
 
   test('文件解析超时也清理交接状态，旧视频停声且可以重试', () async {
     final old = feed.player!;
@@ -281,10 +328,25 @@ class HeldFrameSeekPlayer extends FakePlayerService implements ScrubSeekControl 
   bool get cancelled => _cancel.isCompleted;
   int pauseCalls = 0;
   int pauseFailures = 0;
+  Object? closePauseFailure;
+  final closePauseAttempted = Completer<void>();
+  int disposals = 0;
+  Future<void> Function()? onDispose;
+
+  @override
+  Future<void> dispose() async {
+    disposals++;
+    await onDispose?.call();
+    await super.dispose();
+  }
 
   @override
   Future<void> pause() async {
     pauseCalls++;
+    if (closePauseFailure case final failure?) {
+      closePauseAttempted.complete();
+      throw failure;
+    }
     if (pauseFailures > 0) {
       pauseFailures--;
       throw TimeoutException('模拟原生暂停超时');

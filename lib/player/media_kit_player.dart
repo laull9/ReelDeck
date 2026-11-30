@@ -260,6 +260,10 @@ class MediaKitPlayerService implements PlayerService, ScrubSeekControl {
   Future<void> dispose() async {
     _currentPath = null;
     await _properties?.close();
+    // 暂停超时只结束上层等待；不要在原生命令仍使用句柄时销毁它。
+    if (_nativePause case final pending?) {
+      await pending.then<void>((_) {}, onError: (Object _) {});
+    }
     await _player.dispose();
     presentationReady.dispose();
   }

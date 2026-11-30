@@ -451,25 +451,49 @@ class FeedController extends ChangeNotifier {
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {
+    _disposed = true;
+    _leaveScrub();
+    _preloadGeneration++;
+
+    (Object, StackTrace)? firstFailure;
+    Future<void> attempt(Future<void> Function() step) async {
+      try {
+        await step();
+      } catch (error, stack) {
+        firstFailure ??= (error, stack);
+      }
+    }
+
+    await attempt(() => _pending);
     sourceManager?.removeListener(_sourcesChanged);
     settings.removeListener(_settingsChanged);
-    _preloadGeneration++;
-    await _pending;
     _pauseImage();
-    await _preloadTask;
-    await errorLog.flushed;
-    _disposed = true;
-    await player?.pause();
-    await _savePosition();
-    await _sessionWrites;
-    await _unbind();
-    await pool.dispose();
+    await attempt(() => _preloadTask);
+    await attempt(_unbind);
+    await attempt(() async {
+      await player?.pause();
+    });
+    // 即使原生暂停失败，仍保存最后可用的位置并排空写入。
+    await attempt(() => _savePosition());
+    await attempt(() => _positionWrites);
+    await attempt(() => _sessionWrites);
+    await attempt(() => errorLog.flushed);
+    await attempt(pool.dispose);
+    if (firstFailure case final failure?) {
+      Error.throwWithStackTrace(failure.$1, failure.$2);
+    }
   }
 
   @override
   void dispose() {
     _disposed = true;
-    unawaited(close());
+    unawaited(
+      close().catchError((Object error, StackTrace stack) {
+        FlutterError.reportError(
+          FlutterErrorDetails(exception: error, stack: stack),
+        );
+      }),
+    );
     super.dispose();
   }
 }

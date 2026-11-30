@@ -94,12 +94,30 @@ class _ReelDeckAppState extends State<ReelDeckApp> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _closePlaybackAndDatabase() async {
+    try {
+      await feed.close();
+    } catch (error, stack) {
+      FlutterError.reportError(
+        FlutterErrorDetails(exception: error, stack: stack),
+      );
+    } finally {
+      try {
+        await db.close();
+      } catch (error, stack) {
+        FlutterError.reportError(
+          FlutterErrorDetails(exception: error, stack: stack),
+        );
+      }
+    }
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     feed.removeListener(_syncWakelock);
     WakelockPlus.disable();
-    feed.close().then((_) => db.close());
+    unawaited(_closePlaybackAndDatabase());
     sources.dispose();
     settings.dispose();
     super.dispose();
