@@ -51,6 +51,12 @@ class _FeedProgressBarState extends State<FeedProgressBar> {
     });
   }
 
+  void _cancelDrag() {
+    if (!_isDragging) return;
+    setState(() => _isDragging = false);
+    widget.onScrubCancel?.call();
+  }
+
   @override
   Widget build(BuildContext context) {
     final activeRatio = _currentRatio;
@@ -64,7 +70,7 @@ class _FeedProgressBarState extends State<FeedProgressBar> {
         builder: (context, constraints) {
           final width = constraints.maxWidth;
 
-          return GestureDetector(
+          final gestures = GestureDetector(
             behavior: HitTestBehavior.opaque,
             onHorizontalDragStart: (details) {
               _isDragging = true;
@@ -77,17 +83,14 @@ class _FeedProgressBarState extends State<FeedProgressBar> {
               widget.onScrub?.call(_ratioToDuration(_dragRatio));
             },
             onHorizontalDragEnd: (_) {
+              if (!_isDragging) return;
               final finalTarget = _ratioToDuration(_dragRatio);
               setState(() {
                 _isDragging = false;
               });
               widget.onScrubEnd?.call(finalTarget);
             },
-            onHorizontalDragCancel: () {
-              if (!_isDragging) return;
-              setState(() => _isDragging = false);
-              widget.onScrubCancel?.call();
-            },
+            onHorizontalDragCancel: _cancelDrag,
             onTapUp: (details) {
               _updateRatio(details.localPosition, width);
               final target = _ratioToDuration(_dragRatio);
@@ -150,6 +153,11 @@ class _FeedProgressBarState extends State<FeedProgressBar> {
                 ],
               ),
             ),
+          );
+          // Flutter 把已经赢得手势的 PointerCancel 当作拖动结束发送。
+          return Listener(
+            onPointerCancel: (_) => _cancelDrag(),
+            child: gestures,
           );
         },
       ),

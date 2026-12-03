@@ -78,12 +78,14 @@ void main() {
       expect(ended!.inSeconds > 50, isTrue);
       expect(taps, hasLength(1));
 
+      ended = null;
       final cancelled = await tester.startGesture(origin);
       await cancelled.moveBy(const Offset(30, 0));
       await tester.pump();
       await cancelled.cancel();
       await tester.pumpAndSettle();
       expect(cancels, 1);
+      expect(ended, isNull);
       expect(taps, hasLength(1));
     });
   });
