@@ -79,6 +79,7 @@ class FeedController extends ChangeNotifier {
   Duration? _scrubTarget;
   int _scrubGeneration = 0;
   bool _seekInProgress = false;
+  Object? _seekSwitchHold;
   Timer? _seekTimer;
   (Duration, Completer<void>)? _queuedSeek;
 

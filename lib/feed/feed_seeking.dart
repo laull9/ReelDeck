@@ -83,9 +83,20 @@ extension FeedSeeking on FeedController {
     return done.future;
   }
 
+  /// 暂缓尚未发送的定位。实际翻页会清掉它，回弹则继续定位。
+  void Function() holdSeekForSwitch() {
+    final token = _seekSwitchHold = Object();
+    return () {
+      if (!identical(_seekSwitchHold, token)) return;
+      _seekSwitchHold = null;
+      _dispatchSeek();
+    };
+  }
+
   void _dispatchSeek() {
     if (_disposed ||
         _seekInProgress ||
+        _seekSwitchHold != null ||
         _seekTimer != null ||
         _queuedSeek == null) {
       return;
@@ -93,7 +104,12 @@ extension FeedSeeking on FeedController {
     _seekInProgress = true;
     unawaited(
       _run(() async {
-        if (_seekTimer != null || _queuedSeek == null) return;
+        // 动画也可能在命令加入串行队列之后、真正发送之前开始。
+        if (_seekSwitchHold != null ||
+            _seekTimer != null ||
+            _queuedSeek == null) {
+          return;
+        }
         final (target, done) = _queuedSeek!;
         _queuedSeek = null;
         final active = player;

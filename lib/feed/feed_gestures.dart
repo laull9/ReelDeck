@@ -19,6 +19,7 @@ class FeedGestureHandler extends StatefulWidget {
   final Widget? topOverlay;
   final Widget? bottomOverlay;
   final Widget? statusOverlay;
+  final VoidCallback Function()? onSwitchStart;
   final FutureOr<void> Function() onNext;
   final FutureOr<void> Function() onPrevious;
   final VoidCallback onTogglePlayPause;
@@ -50,6 +51,7 @@ class FeedGestureHandler extends StatefulWidget {
     this.topOverlay,
     this.bottomOverlay,
     this.statusOverlay,
+    this.onSwitchStart,
     required this.onNext,
     required this.onPrevious,
     required this.onTogglePlayPause,
@@ -158,7 +160,9 @@ class FeedGestureHandlerState extends State<FeedGestureHandler>
       return;
     }
     _switching = true;
+    VoidCallback? release;
     try {
+      release = widget.onSwitchStart?.call();
       if (widget.animations) {
         await _animateSlide(
           _dragOffset,
@@ -173,6 +177,7 @@ class FeedGestureHandlerState extends State<FeedGestureHandler>
       final result = next ? widget.onNext() : widget.onPrevious();
       if (result is Future<void>) await result;
     } finally {
+      release?.call();
       if (mounted) setState(() => _dragOffset = 0);
       _switching = false;
     }
