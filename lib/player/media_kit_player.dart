@@ -23,6 +23,7 @@ class MediaKitPlayerService implements PlayerService, ScrubSeekControl {
   NativeProperties? _properties;
   Completer<void>? _scrubConfirmation;
   Future<void>? _nativePause;
+  final _nativeSeek = NativeSeekGate();
   final presentationReady = ValueNotifier<bool>(false);
 
   VideoController get controller => _controller;
@@ -205,6 +206,7 @@ class MediaKitPlayerService implements PlayerService, ScrubSeekControl {
     });
     return pending.timeout(const Duration(seconds: 12));
   }
+
   @override
   Future<void> seekTo(Duration position) => _seek(position);
 
@@ -230,7 +232,7 @@ class MediaKitPlayerService implements PlayerService, ScrubSeekControl {
   Future<void> _seek(Duration position, {Completer<void>? cancellation}) async {
     final deadline = PlaybackDeadline();
     // 等待实际 seek 命令，只取消旧画面的就绪确认。
-    await deadline.wait(_player.seek(position));
+    await _nativeSeek.run(() => _player.seek(position), deadline: deadline);
     if (cancellation?.isCompleted == true) return;
     if (_properties case final properties?) {
       final ready = waitForPlaybackReady(
@@ -244,11 +246,15 @@ class MediaKitPlayerService implements PlayerService, ScrubSeekControl {
         position: position,
         playbackRate: isPlaying ? _player.state.rate : 0,
       );
-      await deadline.wait(
-        cancellation == null
-            ? ready
-            : Future.any<void>([cancellation.future, ready]),
-      );
+      try {
+        await deadline.wait(
+          cancellation == null
+              ? ready
+              : Future.any<void>([cancellation.future, ready]),
+        );
+      } on TimeoutException catch (e) {
+        throw TimeoutException('跳转后画面未就绪', e.duration);
+      }
     }
   }
 
@@ -264,6 +270,7 @@ class MediaKitPlayerService implements PlayerService, ScrubSeekControl {
     if (_nativePause case final pending?) {
       await pending.then<void>((_) {}, onError: (Object _) {});
     }
+    await _nativeSeek.drain();
     await _player.dispose();
     presentationReady.dispose();
   }
