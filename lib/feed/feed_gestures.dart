@@ -124,6 +124,8 @@ class FeedGestureHandlerState extends State<FeedGestureHandler>
   }
 
   Future<void> _animateSlideFrom(double initialOffset) async {
+    // 点按赢得手势时也会触发 verticalDragCancel；零偏移无需回弹。
+    if (initialOffset == 0) return;
     await _animateSlide(initialOffset, 0);
   }
 

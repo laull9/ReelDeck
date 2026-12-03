@@ -289,6 +289,27 @@ void main() {
     expect(active.seeks, [firstTarget, const Duration(seconds: 34)]);
   });
 
+  for (final advances in [true, false]) {
+    test('翻页动画暂缓待发定位，确认翻页则丢弃，回弹则补发（$advances）', () async {
+      final active = feed.player! as HeldFrameSeekPlayer;
+      final original = feed.displayedMediaId;
+      final next = feed.queue.nextId;
+      const target = Duration(seconds: 22);
+      final seek = feed.seekFromProgressBar(target);
+      final resume = feed.holdSeekForSwitch();
+      try {
+        await Future<void>.delayed(const Duration(milliseconds: 160));
+        expect(active.seeks, isEmpty);
+        if (advances) await feed.next();
+      } finally {
+        resume();
+      }
+      await seek.timeout(const Duration(seconds: 2));
+      expect(active.seeks, advances ? isEmpty : [target]);
+      expect(feed.displayedMediaId, advances ? next : original);
+    });
+  }
+
   test('快速连点只提交最后位置', () async {
     final active = feed.player! as HeldFrameSeekPlayer;
     final seeks = [
