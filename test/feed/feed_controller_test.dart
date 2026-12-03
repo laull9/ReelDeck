@@ -250,18 +250,24 @@ void main() {
     expect(state.favorite, true);
     expect(state.playCount, 2);
   });
-  test('松开拖动等待之前的 seek 完成，最终位置不会被旧跳转覆盖', () async {
+  test('已有原生定位未退场时，松手定位不会并发提交', () async {
     await feed.close();
     final slow = SlowSeekPlayer();
     feed = await createFeed(
       pool: PlayerPool(preloadEnabled: false, playerFactory: () => slow),
     );
+    final first = feed.seekTo(const Duration(seconds: 10));
+    await slow.started.future.timeout(const Duration(seconds: 2));
     feed.startScrub();
-    feed.scrubTo(const Duration(seconds: 10));
     feed.scrubTo(const Duration(seconds: 20));
     final done = feed.endScrub(const Duration(seconds: 25));
-    slow.gate.complete();
-    await done;
+    try {
+      await Future<void>.delayed(Duration.zero);
+      expect(slow.seeks, [10]);
+    } finally {
+      slow.gate.complete();
+    }
+    await Future.wait([first, done]);
     expect(slow.position.inSeconds, 25);
     expect(
       (await db.stateDao.getState(feed.currentMediaId!))!.lastPosition,
@@ -462,12 +468,16 @@ void main() {
 }
 
 class SlowSeekPlayer extends FakePlayerService {
+  final started = Completer<void>();
   final gate = Completer<void>();
   final seeks = <int>[];
   @override
   Future<void> seekTo(Duration position) async {
     seeks.add(position.inSeconds);
-    if (seeks.length == 1) await gate.future;
+    if (seeks.length == 1) {
+      started.complete();
+      await gate.future;
+    }
     await super.seekTo(position);
   }
 }

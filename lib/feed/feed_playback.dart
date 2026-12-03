@@ -10,91 +10,6 @@ extension FeedPlayback on FeedController {
     });
   }
 
-  void _leaveScrub() {
-    // 请求入队前撤销旧定位，避免 endScrub 阻塞播放器交接。
-    _scrubGeneration++;
-    _isScrubbing = false;
-    _scrubTarget = null;
-    if (player case final ScrubSeekControl active) {
-      active.cancelScrubConfirmation();
-    }
-  }
-
-  Future<void> _seekForScrub(PlayerService active, Duration target) {
-    if (active case final ScrubSeekControl scrub) {
-      return scrub.seekForScrub(target);
-    }
-    return active.seekTo(target);
-  }
-
-  Future<void> _trackScrubSeek(PlayerService active, Duration target) {
-    _seekInProgress = true;
-    final task = Future<void>.sync(() => _seekForScrub(active, target))
-        .whenComplete(() {
-          _seekInProgress = false;
-          if (_isScrubbing && identical(player, active)) {
-            _dispatchThrottledSeek();
-          }
-        });
-    // 翻页可以等实际命令退场，旧定位失败不能中断新视频。
-    _scrubSeek = task.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return task;
-  }
-
-  void _dispatchThrottledSeek() {
-    final active = player;
-    final target = _scrubTarget;
-    if (_seekInProgress || target == null || _path == null || active == null) {
-      return;
-    }
-    final generation = _scrubGeneration;
-    _scrubTarget = null;
-    unawaited(
-      _trackScrubSeek(active, target).catchError((Object e) {
-        if (_scrubGeneration == generation && identical(player, active)) {
-          error = '跳转失败：$e';
-        }
-      }),
-    );
-  }
-
-  Future<void> _finishScrub(Duration? finalTarget) {
-    if (!_isScrubbing) return Future.value();
-    _isScrubbing = false;
-    final active = player;
-    final media = _openedMediaId;
-    final generation = _scrubGeneration;
-    final target = finalTarget ?? _scrubTarget ?? position;
-    _scrubTarget = null;
-
-    bool stillCurrent() =>
-        _scrubGeneration == generation &&
-        _openedMediaId == media &&
-        identical(player, active) &&
-        _path != null;
-
-    return _run(() async {
-      if (!stillCurrent()) return;
-      await _scrubSeek;
-      if (!stillCurrent()) return;
-      final clamped = Duration(
-        milliseconds: target.inMilliseconds.clamp(0, duration.inMilliseconds),
-      );
-      try {
-        if (imageBytes == null && active != null) {
-          await _trackScrubSeek(active, clamped);
-        }
-      } catch (_) {
-        if (stillCurrent()) rethrow;
-        return;
-      }
-      if (!stillCurrent()) return;
-      position = clamped;
-      _completed = false;
-      await _savePosition(clamped);
-    });
-  }
-
   Future<Duration> _resumePosition(int id) async {
     if (!settings.rememberPosition) return Duration.zero;
     final state = await store?.db.stateDao.getState(id);
@@ -146,6 +61,8 @@ extension FeedPlayback on FeedController {
             busy ||
             _opening ||
             _isScrubbing ||
+            _seekInProgress ||
+            _queuedSeek != null ||
             _openedMediaId != id ||
             currentMediaId != id) {
           return;
@@ -223,6 +140,7 @@ extension FeedPlayback on FeedController {
           busy ||
           _opening ||
           _seekInProgress ||
+          _queuedSeek != null ||
           _isScrubbing ||
           _openedMediaId != id ||
           !identical(player, active) ||
@@ -244,6 +162,7 @@ extension FeedPlayback on FeedController {
   }
 
   Future<void> _recover(String message, {bool skip = true}) async {
+    _leaveScrub();
     try {
       await _unbind();
       await player?.pause();
@@ -334,7 +253,6 @@ extension FeedPlayback on FeedController {
     _preloadGeneration++;
     _pauseImage();
     imageBytes = null;
-    await _scrubSeek;
     error = null;
 
     final media = currentMedia;

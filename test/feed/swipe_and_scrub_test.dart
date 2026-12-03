@@ -24,7 +24,8 @@ void main() {
       Duration? started;
       Duration? scrubbed;
       Duration? ended;
-      Duration? tapped;
+      final taps = <Duration>[];
+      var cancels = 0;
 
       await tester.pumpWidget(
         MaterialApp(
@@ -38,7 +39,8 @@ void main() {
                   onScrubStart: () => started = const Duration(seconds: 10),
                   onScrub: (pos) => scrubbed = pos,
                   onScrubEnd: (pos) => ended = pos,
-                  onSeek: (pos) => tapped = pos,
+                  onScrubCancel: () => cancels++,
+                  onSeek: taps.add,
                 ),
               ),
             ),
@@ -49,14 +51,16 @@ void main() {
       // 单击 50% 处，应定位至 50 秒
       await tester.tapAt(tester.getCenter(find.byType(FeedProgressBar)));
       await tester.pumpAndSettle();
-      expect(tapped, isNotNull);
-      expect((tapped!.inSeconds - 50).abs() <= 2, isTrue);
+      expect(taps.single, const Duration(seconds: 50));
 
       // 拖拽手势：从左向右平滑拖拽
       final origin =
           tester.getTopLeft(find.byType(FeedProgressBar)) +
           const Offset(10, 10);
       final gesture = await tester.startGesture(origin);
+      // 按住后再移动：这曾同时触发点按定位和拖动。
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(taps, hasLength(1));
       await gesture.moveBy(const Offset(30, 0));
       await tester.pump();
       expect(started, isNotNull);
@@ -72,11 +76,20 @@ void main() {
       await tester.pumpAndSettle();
       expect(ended, isNotNull);
       expect(ended!.inSeconds > 50, isTrue);
+      expect(taps, hasLength(1));
+
+      final cancelled = await tester.startGesture(origin);
+      await cancelled.moveBy(const Offset(30, 0));
+      await tester.pump();
+      await cancelled.cancel();
+      await tester.pumpAndSettle();
+      expect(cancels, 1);
+      expect(taps, hasLength(1));
     });
   });
 
   group('FeedController 拖动流控优化测试', () {
-    test('拖拽中 positionStream 不覆盖拖拽位置，多次连续 scrub 只保留最新位置并节流', () async {
+    test('拖拽仅预览进度，松手只提交最后的位置', () async {
       final folder = await Directory.systemTemp.createTemp(
         'reeldeck-scrub-test',
       );
@@ -124,11 +137,14 @@ void main() {
       expect(feed.position.inSeconds, 35);
 
       // 模拟底层播放器发来旧位置更新流，但由于正在 scrubbing，不会被旧进度覆盖
-      fakePlayer.seekTo(const Duration(seconds: 5));
+      expect(fakePlayer.position, isNot(const Duration(seconds: 15)));
+      expect(fakePlayer.position, isNot(const Duration(seconds: 35)));
+      await fakePlayer.seekTo(const Duration(seconds: 5));
       expect(feed.position.inSeconds, 35);
 
       await feed.endScrub();
       expect(feed.isScrubbing, isFalse);
+      expect(fakePlayer.position, const Duration(seconds: 35));
     });
   });
 

@@ -8,6 +8,7 @@ class FeedProgressBar extends StatefulWidget {
   final ValueChanged<Duration>? onScrub;
   final VoidCallback? onScrubStart;
   final ValueChanged<Duration>? onScrubEnd;
+  final VoidCallback? onScrubCancel;
 
   const FeedProgressBar({
     super.key,
@@ -18,6 +19,7 @@ class FeedProgressBar extends StatefulWidget {
     this.onScrub,
     this.onScrubStart,
     this.onScrubEnd,
+    this.onScrubCancel,
   });
 
   @override
@@ -81,7 +83,12 @@ class _FeedProgressBarState extends State<FeedProgressBar> {
               });
               widget.onScrubEnd?.call(finalTarget);
             },
-            onTapDown: (details) {
+            onHorizontalDragCancel: () {
+              if (!_isDragging) return;
+              setState(() => _isDragging = false);
+              widget.onScrubCancel?.call();
+            },
+            onTapUp: (details) {
               _updateRatio(details.localPosition, width);
               final target = _ratioToDuration(_dragRatio);
               widget.onSeek?.call(target);
