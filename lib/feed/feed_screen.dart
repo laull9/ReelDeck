@@ -103,6 +103,7 @@ class _FeedScreenState extends State<FeedScreen> {
               doubleTapFavorite: settings.doubleTapFavorite,
               keyboardEnabled: settings.keyboardEnabled,
               swipeEnabled: feed.currentMediaId != null && !feed.busy,
+              onSwitchStart: feed.holdSeekForSwitch,
               onNext: feed.next,
               onPrevious: feed.previous,
               onTogglePlayPause: () {

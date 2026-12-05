@@ -82,6 +82,8 @@ void main() {
     final volRight = tester.getTopRight(find.byTooltip('静音')).dx;
     expect(((prevLeft + volRight) / 2 - 160).abs(), lessThan(1));
     await tester.tap(find.byTooltip('更多操作'));
+    // 父级仍会等待双击判定，不能依赖零偏移回弹来维持帧调度。
+    await tester.pump(const Duration(milliseconds: 350));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     await tester.tap(find.text('移入回收站'));

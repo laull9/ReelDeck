@@ -212,46 +212,147 @@ void main() {
     expect(feed.isPlaying, true);
   });
 
-  for (final duringFinalSeek in [false, true]) {
-    test('翻页不等待旧画面确认（松手定位：$duringFinalSeek）', () async {
-      final old = feed.player! as HeldFrameSeekPlayer;
-      final oldId = feed.currentMediaId!;
-      final target = feed.queue.nextId!;
-      final blocked = Duration(seconds: duringFinalSeek ? 25 : 10);
-      old.blockAt = blocked;
-      feed.startScrub();
-      feed.scrubTo(const Duration(seconds: 10));
-      feed.scrubTo(const Duration(seconds: 20));
-      final finish = feed.endScrub(const Duration(seconds: 25));
-      try {
-        await old.started.future.timeout(const Duration(seconds: 2));
-        expect(old.isPlaying, true);
-        await feed.next().timeout(const Duration(seconds: 2));
-        expect(old.cancelled, true);
-        expect(old.frame.isCompleted, false);
-        expect(old.isPlaying, false);
-        expect(feed.displayedMediaId, target);
-        expect(feed.player!.position, Duration.zero);
-        expect(feed.error, isNull);
-        expect(
-          (await db.stateDao.getState(oldId))?.lastPosition,
-          blocked.inMilliseconds,
-        );
-      } finally {
-        old.frame.complete();
-        await finish;
-      }
+  test('滑动切片不等待已经提交的松手定位确认', () async {
+    final old = feed.player! as HeldFrameSeekPlayer;
+    final oldId = feed.currentMediaId!;
+    final target = feed.queue.nextId!;
+    const blocked = Duration(seconds: 25);
+    old.blockAt = blocked;
+    feed.startScrub();
+    feed.scrubTo(const Duration(seconds: 10));
+    feed.scrubTo(const Duration(seconds: 20));
+    expect(old.seeks, isEmpty);
+    final finish = feed.endScrub(blocked);
+    try {
+      await old.started.future.timeout(const Duration(seconds: 2));
+      expect(old.isPlaying, true);
+      await feed.next().timeout(const Duration(seconds: 2));
+      expect(old.cancelled, true);
+      expect(old.frame.isCompleted, false);
+      expect(old.isPlaying, false);
+      expect(old.seeks, [blocked]);
       expect(feed.displayedMediaId, target);
       expect(feed.player!.position, Duration.zero);
+      expect(feed.error, isNull);
+      expect(
+        (await db.stateDao.getState(oldId))?.lastPosition,
+        blocked.inMilliseconds,
+      );
+    } finally {
+      old.frame.complete();
+      await finish;
+    }
+    expect(feed.displayedMediaId, target);
+    expect(feed.player!.position, Duration.zero);
+  });
+
+  test('暂停丢弃快速连点中尚未提交的定位，并取消旧画面确认', () async {
+    final old = feed.player! as HeldFrameSeekPlayer;
+    const blocked = Duration(seconds: 15);
+    old.blockAt = blocked;
+    final first = feed.seekFromProgressBar(blocked);
+    await old.started.future.timeout(const Duration(seconds: 2));
+    final taps = [
+      for (final seconds in [10, 30, 20, 40])
+        feed.seekFromProgressBar(Duration(seconds: seconds)),
+    ];
+    try {
+      await feed.togglePlayPause().timeout(const Duration(seconds: 2));
+      await Future.wait([first, ...taps]);
+      expect(old.cancelled, isTrue);
+      expect(old.frame.isCompleted, isFalse);
+      expect(old.isPlaying, isFalse);
+      expect(old.seeks, [blocked]);
+    } finally {
+      old.frame.complete();
+    }
+  });
+
+  test('旧定位还在解码时，快速连点只保留一个新目标', () async {
+    final active = feed.player! as HeldFrameSeekPlayer;
+    const firstTarget = Duration(seconds: 15);
+    active.blockAt = firstTarget;
+    final first = feed.seekFromProgressBar(firstTarget);
+    await active.started.future.timeout(const Duration(seconds: 2));
+    final queued = [
+      for (final seconds in [12, 27, 16, 34])
+        feed.seekFromProgressBar(Duration(seconds: seconds)),
+    ];
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(active.seeks, [firstTarget]);
+      expect(active.cancelled, isFalse);
+    } finally {
+      active.frame.complete();
+    }
+    await Future.wait([first, ...queued]).timeout(const Duration(seconds: 2));
+    expect(active.seeks, [firstTarget, const Duration(seconds: 34)]);
+  });
+
+  for (final advances in [true, false]) {
+    test('翻页动画暂缓待发定位，确认翻页则丢弃，回弹则补发（$advances）', () async {
+      final active = feed.player! as HeldFrameSeekPlayer;
+      final original = feed.displayedMediaId;
+      final next = feed.queue.nextId;
+      const target = Duration(seconds: 22);
+      final seek = feed.seekFromProgressBar(target);
+      final resume = feed.holdSeekForSwitch();
+      try {
+        await Future<void>.delayed(const Duration(milliseconds: 160));
+        expect(active.seeks, isEmpty);
+        if (advances) await feed.next();
+      } finally {
+        resume();
+      }
+      await seek.timeout(const Duration(seconds: 2));
+      expect(active.seeks, advances ? isEmpty : [target]);
+      expect(feed.displayedMediaId, advances ? next : original);
     });
   }
+
+  test('快速连点只提交最后位置', () async {
+    final active = feed.player! as HeldFrameSeekPlayer;
+    final seeks = [
+      for (final seconds in [12, 27, 16, 34])
+        feed.seekFromProgressBar(Duration(seconds: seconds)),
+    ];
+    await Future.wait(seeks).timeout(const Duration(seconds: 2));
+    expect(active.seeks, [const Duration(seconds: 34)]);
+    expect(feed.position, const Duration(seconds: 34));
+  });
+
+  test('松手定位的存档写入挂起时，暂停仍先停止声音', () async {
+    final old = feed.player! as HeldFrameSeekPlayer;
+    db.delayed.delayPosition = true;
+    const last = Duration(seconds: 24);
+    feed.startScrub();
+    feed.scrubTo(last);
+    final finish = feed.endScrub();
+    Future<void>? pause;
+    try {
+      await db.delayed.positionStarted.future.timeout(
+        const Duration(seconds: 2),
+      );
+      final paused = old.playingStream.firstWhere((playing) => !playing);
+      pause = feed.togglePlayPause();
+      await paused.timeout(const Duration(seconds: 2));
+      expect(old.isPlaying, isFalse);
+      expect(old.seeks, [last]);
+    } finally {
+      db.delayed.positionRelease.complete();
+      await finish;
+      await pause;
+    }
+  });
 
   test('翻页保存旧进度时先停止旧声音', () async {
     final old = feed.player!;
     db.delayed.delayPosition = true;
     final opening = feed.next();
     try {
-      await db.delayed.positionStarted.future.timeout(const Duration(seconds: 2));
+      await db.delayed.positionStarted.future.timeout(
+        const Duration(seconds: 2),
+      );
       expect(old.isPlaying, false);
     } finally {
       db.delayed.delayPosition = false;
@@ -336,8 +437,10 @@ class FailingResolver extends SourceManager {
   }
 }
 
-class HeldFrameSeekPlayer extends FakePlayerService implements ScrubSeekControl {
+class HeldFrameSeekPlayer extends FakePlayerService
+    implements ScrubSeekControl {
   Duration? blockAt;
+  final seeks = <Duration>[];
   final started = Completer<void>();
   final frame = Completer<void>();
   final _cancel = Completer<void>();
@@ -373,6 +476,7 @@ class HeldFrameSeekPlayer extends FakePlayerService implements ScrubSeekControl 
 
   @override
   Future<void> seekForScrub(Duration position) async {
+    seeks.add(position);
     await seekTo(position); // 命令已确认，只有旧画面的确认挂起。
     if (position != blockAt) return;
     started.complete();

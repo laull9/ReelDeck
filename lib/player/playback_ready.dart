@@ -43,3 +43,29 @@ Future<void> waitForPlaybackReady({
     await deadline.wait(Future<void>.delayed(const Duration(milliseconds: 50)));
   }
 }
+
+/// 等待超时只结束 Dart 调用，不释放仍被原生 seek 占用的槽。
+class NativeSeekGate {
+  Future<void>? _pending;
+
+  Future<void> run(
+    Future<void> Function() submit, {
+    required PlaybackDeadline deadline,
+  }) async {
+    if (_pending != null) {
+      throw StateError('上一次视频跳转仍未完成');
+    }
+    final pending = _pending = Future<void>.sync(submit).whenComplete(() {
+      _pending = null;
+    });
+    try {
+      await deadline.wait(pending);
+    } on TimeoutException catch (e) {
+      throw TimeoutException('原生跳转命令未响应', e.duration);
+    }
+  }
+
+  Future<void> drain() async {
+    await _pending?.then<void>((_) {}, onError: (Object _) {});
+  }
+}

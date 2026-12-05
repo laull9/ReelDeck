@@ -22,6 +22,7 @@ import '../sources/source.dart';
 import '../sources/source_manager.dart';
 
 part 'feed_playback.dart';
+part 'feed_seeking.dart';
 part 'feed_images.dart';
 part 'feed_actions.dart';
 
@@ -78,7 +79,9 @@ class FeedController extends ChangeNotifier {
   Duration? _scrubTarget;
   int _scrubGeneration = 0;
   bool _seekInProgress = false;
-  Future<void> _scrubSeek = Future.value();
+  Object? _seekSwitchHold;
+  Timer? _seekTimer;
+  (Duration, Completer<void>)? _queuedSeek;
 
   bool get isScrubbing => _isScrubbing;
 
@@ -343,7 +346,7 @@ class FeedController extends ChangeNotifier {
       ['shuffle', 'smart'].contains(settings.queueOrder);
 
   Future<void> next() {
-    if (canGoNext) _leaveScrub();
+    _leaveScrub();
     return _run(_advance);
   }
 
@@ -368,6 +371,7 @@ class FeedController extends ChangeNotifier {
       await _open(saveOutgoingPosition: true);
     });
   }
+
   Future<void> reshuffle() => _run(() async {
     await _savePosition();
     queue.reshuffle();
@@ -393,61 +397,36 @@ class FeedController extends ChangeNotifier {
     }
     await _open();
   });
-  Future<void> togglePlayPause() => _run(() async {
-    if (_path == null) return;
-    if (imageBytes != null) {
-      _playing = !_playing;
-      _startImageClock();
-      await _savePosition();
-      return;
-    }
-    if (player!.isPlaying) {
-      await player!.pause();
-      await _savePosition();
-    } else {
-      await player!.play();
-    }
-  });
-  Future<void> seekTo(Duration value) => _run(() async {
-    if (_path == null) return;
-    final clamped = Duration(
-      milliseconds: value.inMilliseconds.clamp(0, duration.inMilliseconds),
-    );
-    position = clamped;
-    _notify();
-    if (imageBytes == null) await player?.seekTo(clamped);
-    _completed = false;
-    await _savePosition(clamped);
-  });
-
-  void startScrub() {
-    if (_opening || busy || _path == null) return;
+  Future<void> togglePlayPause() async {
     _leaveScrub();
-    _isScrubbing = true;
+    Future<void>? saved;
+    await _run(() async {
+      if (_path == null) return;
+      if (imageBytes != null) {
+        _playing = !_playing;
+        _startImageClock();
+        saved = _savePosition();
+        return;
+      }
+      if (player!.isPlaying) {
+        await player!.pause();
+        saved = _savePosition();
+      } else {
+        await player!.play();
+      }
+    });
+    await saved;
   }
 
-  void scrubTo(Duration target) {
-    if (!_isScrubbing || _path == null) return;
-    final clamped = Duration(
-      milliseconds: target.inMilliseconds.clamp(0, duration.inMilliseconds),
-    );
-    _scrubTarget = clamped;
-    position = clamped;
-    _notify();
-    if (imageBytes == null) _dispatchThrottledSeek();
+  Future<void> suspend() {
+    _leaveScrub();
+    return _run(() async {
+      await player?.pause();
+      _pauseImage();
+      await _savePosition();
+    });
   }
 
-  Future<void> endScrub([Duration? finalTarget]) => _finishScrub(finalTarget);
-
-  void seekForward({Duration amount = const Duration(seconds: 5)}) =>
-      seekTo(position + amount);
-  void seekBackward({Duration amount = const Duration(seconds: 5)}) =>
-      seekTo(position - amount);
-  Future<void> suspend() => _run(() async {
-    await player?.pause();
-    _pauseImage();
-    await _savePosition();
-  });
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {

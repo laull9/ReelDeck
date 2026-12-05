@@ -19,6 +19,7 @@ class FeedGestureHandler extends StatefulWidget {
   final Widget? topOverlay;
   final Widget? bottomOverlay;
   final Widget? statusOverlay;
+  final VoidCallback Function()? onSwitchStart;
   final FutureOr<void> Function() onNext;
   final FutureOr<void> Function() onPrevious;
   final VoidCallback onTogglePlayPause;
@@ -50,6 +51,7 @@ class FeedGestureHandler extends StatefulWidget {
     this.topOverlay,
     this.bottomOverlay,
     this.statusOverlay,
+    this.onSwitchStart,
     required this.onNext,
     required this.onPrevious,
     required this.onTogglePlayPause,
@@ -122,6 +124,8 @@ class FeedGestureHandlerState extends State<FeedGestureHandler>
   }
 
   Future<void> _animateSlideFrom(double initialOffset) async {
+    // 点按赢得手势时也会触发 verticalDragCancel；零偏移无需回弹。
+    if (initialOffset == 0) return;
     await _animateSlide(initialOffset, 0);
   }
 
@@ -158,7 +162,9 @@ class FeedGestureHandlerState extends State<FeedGestureHandler>
       return;
     }
     _switching = true;
+    VoidCallback? release;
     try {
+      release = widget.onSwitchStart?.call();
       if (widget.animations) {
         await _animateSlide(
           _dragOffset,
@@ -173,6 +179,7 @@ class FeedGestureHandlerState extends State<FeedGestureHandler>
       final result = next ? widget.onNext() : widget.onPrevious();
       if (result is Future<void>) await result;
     } finally {
+      release?.call();
       if (mounted) setState(() => _dragOffset = 0);
       _switching = false;
     }

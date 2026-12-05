@@ -58,13 +58,15 @@ ORG_GRADLE_PROJECT_reeldeckNdkVersion=27.1.12297006 flutter build apk --release 
 
 ## Release 约束
 
-版本标签必须采用 `v` 加 pubspec 版本，如 `v0.3.0`。手动发布必须给出已存在、且指向本次提交的标签；工作流不自动创建标签，也不使用写死的默认版本。
+版本标签必须采用 `v` 加 pubspec 版本，如 `v0.3.0`。手动发布必须给出已存在、且指向本次提交的标签；手动路径不自动创建标签。v0.5.3 的授权合并另走一次性主分支门禁：所有平台打包成功，并验证 Android 版本和签名后，才将标签指向合并提交并上传。
 
 四组构建任务全部成功后才汇总并上传 10 个文件。Windows 检查整个目录中的 PE 架构和必需 DLL；Linux 检查 ELF 架构、动态链接、deb 安装和启动；macOS 拆分并检查全部 Mach-O 后重新本地签名；Android 检查 APK 的唯一 ABI 与 Flutter、Dart AOT、libmpv 库。
 
 macOS 的本地签名用于保持包内签名一致，未包含 Developer ID 与公证。CI 中的 Linux 启动检查使用 Xvfb，只覆盖安装和启动，不代替硬件解码与外置卷测试。设备验收记录见 [TODO](../TODO.md)。
 
 ## 版本记录
+
+[v0.5.3](versions/v0.5.3.md) 改善拖动及连点后的播放控制；Android 真机黑屏仍待复测。
 
 [v0.5.1](versions/v0.5.1.md) 修复中途坏帧误触发恢复、原生属性查询阻塞界面，以及切换等待时黑屏仍播放旧声音的问题。
 
